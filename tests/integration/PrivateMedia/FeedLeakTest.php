@@ -103,9 +103,17 @@ class FeedLeakTest extends WPTestCase {
 
 		$this->assertTrue( is_feed(), "Sanity: {$url} should resolve to a feed." );
 
+		// Not do_feed(): core loads the template with require_once, so a second
+		// feed render in the same process would output nothing.
+		$template = is_comment_feed() ? 'feed-rss2-comments.php' : 'feed-rss2.php';
+
 		ob_start();
-		do_feed();
-		return (string) ob_get_clean();
+		load_template( ABSPATH . WPINC . '/' . $template, false );
+		$feed = (string) ob_get_clean();
+
+		$this->assertStringContainsString( '<channel>', $feed, "Sanity: {$url} should render a feed." );
+
+		return $feed;
 	}
 
 	/**
@@ -199,5 +207,39 @@ class FeedLeakTest extends WPTestCase {
 		// through the signer, so no presigned URL appears.
 		$this->assertStringNotContainsString( self::SIGNED_MARKER, $feed, 'The comment feed must not contain a presigned URL.' );
 		$this->assertStringNotContainsString( 'X-Amz-', $feed, 'The comment feed must not contain any S3 signature params.' );
+	}
+
+	/**
+	 * The attachment feed must not list private attachments to anonymous users.
+	 *
+	 * Guards against the hm-private-media#30 leak (`/?feed=rss2&post_type=attachment`).
+	 * Attachments here stay `inherit`, which core omits from status-less front-end
+	 * queries; this fails if a query filter ever widens that.
+	 */
+	public function testAttachmentFeedDoesNotListPrivateAttachments() {
+		[ $private_id ] = $this->create_private_attachment_with_file();
+		wp_update_post( [ 'ID' => $private_id, 'post_title' => 'Zebra Private Photo' ] );
+
+		wp_set_current_user( 0 );
+		$feed = $this->capture_feed( '/?feed=rss2&post_type=attachment' );
+
+		$this->assertStringNotContainsString( 'Zebra Private Photo', $feed, 'The attachment feed must not list private attachments.' );
+		$this->assertStringNotContainsString( 'X-Amz-', $feed, 'The attachment feed must not contain any S3 signature params.' );
+	}
+
+	/**
+	 * Front-end search must not return private attachments to anonymous users.
+	 */
+	public function testFrontEndSearchDoesNotReturnPrivateAttachments() {
+		[ $private_id ] = $this->create_private_attachment_with_file();
+		wp_update_post( [ 'ID' => $private_id, 'post_title' => 'Zebra Private Photo' ] );
+
+		wp_set_current_user( 0 );
+
+		foreach ( [ '/?s=Zebra', '/?s=Zebra&post_type=attachment' ] as $url ) {
+			$this->go_to( $url );
+			$this->assertTrue( is_search(), "Sanity: {$url} should be a search." );
+			$this->assertNotContains( $private_id, wp_list_pluck( $GLOBALS['wp_query']->posts, 'ID' ), "{$url} must not return the private attachment." );
+		}
 	}
 }
